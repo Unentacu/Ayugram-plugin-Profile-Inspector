@@ -1,0 +1,1932 @@
+# -*- coding: utf-8 -*-
+# Profile Inspector — автоматическая локальная история профилей для AyuGram / exteraGram.
+
+import json
+import os
+import shutil
+from datetime import datetime
+
+from base_plugin import BasePlugin, MenuItemData, MenuItemType, MethodHook
+from hook_utils import find_class
+from file_utils import (
+    get_documents_dir,
+    ensure_dir_exists,
+    read_file,
+    write_file,
+)
+from ui.alert import AlertDialogBuilder
+from ui.settings import Header, Text
+
+
+__id__ = "profile_inspector"
+__name__ = "Profile Inspector"
+__description__ = "Автоматически сохраняет изменения профилей и показывает визуальную историю."
+__author__ = "Arenty"
+__version__ = "1.3.10"
+__icon__ = "exteraPlugins/1"
+__app_version__ = ">=13.1.1"
+__sdk_version__ = ">=1.4.4.3"
+__category__ = ["tools", "privacy"]
+
+
+def now_text():
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def obj_value(obj, name, default=None):
+    if obj is None:
+        return default
+    try:
+        result = getattr(obj, name)
+        return default if result is None else result
+    except Exception:
+        return default
+
+
+def safe_text(value):
+    if value is None:
+        return ""
+    try:
+        return str(value)
+    except Exception:
+        return ""
+
+
+def java_field(obj, field_name):
+    """Read a Java field through reflection; does not depend on hook_utils helpers."""
+    if obj is None:
+        return None
+    try:
+        cls = obj.getClass()
+        while cls is not None:
+            try:
+                field = cls.getDeclaredField(field_name)
+                field.setAccessible(True)
+                return field.get(obj)
+            except Exception:
+                cls = cls.getSuperclass()
+    except Exception:
+        pass
+    return None
+
+
+def class_name(obj):
+    try:
+        return safe_text(obj.getClass().getName())
+    except Exception:
+        return ""
+
+
+def is_user_object(obj):
+    if obj is None:
+        return False
+    try:
+        uid = obj_value(obj, "id", None)
+        first = obj_value(obj, "first_name", None)
+        return uid is not None and first is not None
+    except Exception:
+        return False
+
+
+def extract_user_and_full(fragment, args):
+    user = None
+    full = None
+
+    # Common ProfileActivity fields. Fields may differ between app builds.
+    for field_name in ("currentUser", "user", "userObject", "selectedUser"):
+        candidate = java_field(fragment, field_name)
+        if is_user_object(candidate):
+            user = candidate
+            break
+
+    for field_name in ("userInfo", "userFull", "currentUserFull"):
+        candidate = java_field(fragment, field_name)
+        if candidate is not None:
+            full = candidate
+            break
+
+    # Some profile methods receive User / UserFull as arguments.
+    try:
+        for candidate in args:
+            if candidate is None:
+                continue
+            name = class_name(candidate)
+            if "UserFull" in name or "UserFull" in safe_text(candidate):
+                full = candidate
+            elif is_user_object(candidate):
+                user = candidate
+    except Exception:
+        pass
+
+    # A few builds keep the current user in a nested fragment argument bundle.
+    if user is None:
+        try:
+            bundle = fragment.getArguments()
+            if bundle is not None:
+                uid = bundle.getLong("user_id", 0)
+                if uid:
+                    from org.telegram.messenger import UserConfig, MessagesController
+                    account = UserConfig.selectedAccount
+                    controller = MessagesController.getInstance(account)
+                    candidate = controller.getUser(uid)
+                    if is_user_object(candidate):
+                        user = candidate
+        except Exception:
+            pass
+
+    return user, full
+
+
+def collect_usernames(user):
+    result = []
+    primary = safe_text(obj_value(user, "username", ""))
+    if primary:
+        result.append({
+            "username": primary,
+            "active": True,
+            "primary": True,
+        })
+
+    variants = obj_value(user, "usernames", None)
+    if variants is not None:
+        try:
+            for item in variants:
+                username = safe_text(obj_value(item, "username", ""))
+                if not username:
+                    continue
+                active = obj_value(item, "active", None)
+                editable = obj_value(item, "editable", None)
+                record = {
+                    "username": username,
+                    "active": None if active is None else bool(active),
+                    "editable": None if editable is None else bool(editable),
+                    "primary": False,
+                }
+                if record not in result:
+                    result.append(record)
+        except Exception:
+            pass
+    return result
+
+
+
+class ProfileCaptureHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def after_hooked_method(self, param):
+        try:
+            fragment = param.thisObject
+            user, full = extract_user_and_full(fragment, param.args)
+            if user is None:
+                return
+            self.plugin.capture_user(user, full)
+        except Exception:
+            self.plugin.logger.exception("Automatic profile capture failed")
+
+
+class ProfileInspectorPlugin(BasePlugin):
+    def on_plugin_load(self):
+        self.archive_dir = os.path.join(get_documents_dir(), "ProfileInspector")
+        self.export_dir = os.path.join(self.archive_dir, "Exports")
+        ensure_dir_exists(self.archive_dir)
+        ensure_dir_exists(self.export_dir)
+        self.archive_path = os.path.join(self.archive_dir, "history.json")
+        self.archive = self.load_archive()
+        self._remove_legacy_avatar_data()
+        self.hook_handles = []
+        self.hook_targets = []
+        self.install_profile_hooks()
+
+        # These actions appear in the three-dot profile action menu.
+        self.view_item_id = None
+        self.export_item_id = self.add_menu_item(
+            MenuItemData(
+                menu_type=MenuItemType.PROFILE_ACTION_MENU,
+                text="Экспорт профиля",
+                on_click=self.export_profile_from_menu,
+                icon="msg_download",
+                priority=90,
+            )
+        )
+        self.logger.info(
+            "Profile Inspector loaded. Automatic hooks installed: %s",
+            len(self.hook_handles),
+        )
+
+    def on_plugin_unload(self):
+        self.save_archive()
+
+    def install_profile_hooks(self):
+        """
+        Hook ProfileActivity lifecycle/data methods using the documented
+        BasePlugin.hook_all_methods API. No get_method/get_private_field imports.
+        """
+        try:
+            profile_class = find_class("org.telegram.ui.ProfileActivity")
+            if profile_class is None:
+                self.logger.error("ProfileActivity class not found; automatic capture is unavailable")
+                return
+
+            hook = ProfileCaptureHook(self)
+            for method_name in (
+                "onFragmentCreate",
+                "onResume",
+                "setInfo",
+                "updateProfileData",
+            ):
+                try:
+                    handles = self.hook_all_methods(profile_class, method_name, hook)
+                    if handles:
+                        for handle in handles:
+                            self.hook_handles.append(handle)
+                        self.hook_targets.append(method_name)
+                        self.logger.info(
+                            "Automatic capture hook installed: %s (%s)",
+                            method_name,
+                            len(handles),
+                        )
+                except Exception:
+                    self.logger.exception("Could not hook ProfileActivity.%s", method_name)
+        except Exception:
+            self.logger.exception("Could not initialize automatic profile hooks")
+
+    def load_archive(self):
+        try:
+            raw = read_file(self.archive_path)
+            if raw:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    return parsed
+        except Exception:
+            self.logger.exception("Could not load profile history")
+        return {}
+
+    def _remove_legacy_avatar_data(self):
+        """Remove all avatar metadata and locally saved avatar files from old versions."""
+        changed = False
+        for entry in self.archive.values():
+            if not isinstance(entry, dict):
+                continue
+            if "avatars" in entry:
+                entry.pop("avatars", None)
+                changed = True
+            current = entry.get("current")
+            if isinstance(current, dict):
+                for key in ("photo_id", "photo_path"):
+                    if key in current:
+                        current.pop(key, None)
+                        changed = True
+            filtered_events = []
+            for event in entry.get("events", []) or []:
+                if not isinstance(event, dict):
+                    continue
+                original = event.get("changes", []) or []
+                remaining = [
+                    change for change in original
+                    if safe_text(change.get("field")) not in ("Новая аватарка", "Аватарка")
+                ]
+                if len(remaining) != len(original):
+                    changed = True
+                if remaining:
+                    event["changes"] = remaining
+                    filtered_events.append(event)
+                elif original:
+                    changed = True
+            if len(filtered_events) != len(entry.get("events", []) or []):
+                changed = True
+            entry["events"] = filtered_events
+
+        for folder_name in ("Avatars", "SavedAvatars"):
+            old_dir = os.path.join(self.archive_dir, folder_name)
+            if os.path.isdir(old_dir):
+                try:
+                    shutil.rmtree(old_dir)
+                    self.logger.info("Removed legacy avatar folder: %s", folder_name)
+                except Exception:
+                    self.logger.exception("Could not remove legacy avatar folder: %s", folder_name)
+
+        # Older builds created ZIP exports; the current exporter is TXT-only.
+        if os.path.isdir(self.export_dir):
+            for filename in os.listdir(self.export_dir):
+                if filename.lower().endswith(".zip"):
+                    try:
+                        os.remove(os.path.join(self.export_dir, filename))
+                    except Exception:
+                        self.logger.exception("Could not remove old ZIP export: %s", filename)
+        if changed:
+            self.save_archive()
+
+    def save_archive(self):
+        try:
+            ensure_dir_exists(self.archive_dir)
+            write_file(
+                self.archive_path,
+                json.dumps(self.archive, ensure_ascii=False, indent=2),
+            )
+            return True
+        except Exception:
+            self.logger.exception("Could not save profile history")
+            return False
+
+    def is_own_user(self, user):
+        if bool(obj_value(user, "self", False)):
+            return True
+        try:
+            from org.telegram.messenger import UserConfig
+            account = UserConfig.selectedAccount
+            own_user = UserConfig.getInstance(account).getCurrentUser()
+            own_id = obj_value(own_user, "id", None)
+            user_id = obj_value(user, "id", None)
+            return own_id is not None and user_id is not None and int(own_id) == int(user_id)
+        except Exception:
+            return False
+
+
+
+    def capture_user(self, user, full=None):
+        """Capture textual profile fields only."""
+        try:
+            if user is None:
+                return
+            if bool(obj_value(user, "bot", False)) or bool(obj_value(user, "deleted", False)):
+                return
+            if self.is_own_user(user):
+                return
+
+            user_id = obj_value(user, "id", None)
+            if user_id is None:
+                return
+
+            phone = safe_text(obj_value(user, "phone", ""))
+            bio = None
+            if full is not None:
+                about = obj_value(full, "about", None)
+                if about is not None:
+                    bio = safe_text(about)
+
+            snapshot = {
+                "id": safe_text(user_id),
+                "first_name": safe_text(obj_value(user, "first_name", "")),
+                "last_name": safe_text(obj_value(user, "last_name", "")),
+                "username": safe_text(obj_value(user, "username", "")),
+                "usernames": collect_usernames(user),
+                "phone": phone,
+                "phone_state": "visible" if phone else "not_visible_to_this_account",
+                "bio": bio,
+            }
+            self.record_snapshot(snapshot)
+        except Exception:
+            self.logger.exception("Could not capture profile")
+    def record_snapshot(self, snapshot):
+        user_id = snapshot["id"]
+        entry = self.archive.get(user_id)
+
+        if entry is None:
+            entry = {
+                "id": user_id,
+                "first_seen": now_text(),
+                "last_seen": None,
+                "current": {},
+                "events": [],
+                "field_history": {},
+                "visits": 0,
+            }
+            self.archive[user_id] = entry
+
+        observed_at = now_text()
+        old = entry.get("current", {})
+        changes = []
+        labels = {
+            "first_name": "Имя",
+            "last_name": "Фамилия",
+            "username": "Username",
+            "usernames": "Дополнительные username",
+            "bio": "О себе",
+            "phone": "Номер телефона",
+            "phone_state": "Доступность номера",
+        }
+
+        # Keep a chronological value stream for every field. Empty username/phone
+        # values are explicit and displayed as "нет", rather than being omitted.
+        history_fields = (
+            "username", "phone", "first_name", "last_name", "usernames", "bio"
+        )
+        history = entry.setdefault("field_history", {})
+        if not any(history.values()) and entry.get("events"):
+            event_field_map = {
+                "Имя": "first_name",
+                "Фамилия": "last_name",
+                "Основной username": "username",
+                "Username": "username",
+                "Дополнительные username": "usernames",
+                "О себе": "bio",
+                "Bio": "bio",
+                "Телефон": "phone",
+                "Номер телефона": "phone",
+            }
+            for old_event in entry.get("events", []):
+                for old_change in old_event.get("changes", []):
+                    target_key = event_field_map.get(safe_text(old_change.get("field")))
+                    if not target_key:
+                        continue
+                    old_value = old_change.get("new")
+                    if target_key in ("username", "phone", "first_name", "last_name"):
+                        old_value = safe_text(old_value).strip() or "нет"
+                    elif target_key == "usernames":
+                        names = []
+                        try:
+                            for item in (old_value or []):
+                                name = safe_text(item.get("username", "")).strip()
+                                if name and name not in names:
+                                    names.append(name)
+                        except Exception:
+                            pass
+                        old_value = names if names else "нет"
+                    elif target_key == "bio":
+                        old_value = safe_text(old_value).strip() or "нет"
+                    migrated = history.setdefault(target_key, [])
+                    if not migrated and old_change.get("old") is not None:
+                        initial_value = old_change.get("old")
+                        if target_key in ("username", "phone", "first_name", "last_name", "bio"):
+                            initial_value = safe_text(initial_value).strip() or "нет"
+                        elif target_key == "usernames":
+                            initial_names = []
+                            try:
+                                for item in (initial_value or []):
+                                    initial_name = safe_text(item.get("username", "")).strip()
+                                    if initial_name and initial_name not in initial_names:
+                                        initial_names.append(initial_name)
+                            except Exception:
+                                pass
+                            initial_value = initial_names if initial_names else "нет"
+                        migrated.append({
+                            "time": entry.get("first_seen") or old_event.get("time"),
+                            "value": initial_value,
+                        })
+                    if not migrated or migrated[-1].get("value") != old_value:
+                        migrated.append({"time": old_event.get("time"), "value": old_value})
+
+        for key in history_fields:
+            value = snapshot.get(key)
+            if key == "bio" and value is None:
+                continue
+            if key in ("username", "phone", "first_name", "last_name"):
+                stored_value = safe_text(value).strip() or "нет"
+            elif key == "usernames":
+                names = []
+                try:
+                    for item in (value or []):
+                        name = safe_text(item.get("username", "")).strip()
+                        if name and name not in names:
+                            names.append(name)
+                except Exception:
+                    pass
+                stored_value = names if names else "нет"
+            else:
+                stored_value = safe_text(value).strip() or "нет"
+
+            records = history.setdefault(key, [])
+            if not records or records[-1].get("value") != stored_value:
+                records.append({"time": observed_at, "value": stored_value})
+
+        # The numeric Telegram ID is retained permanently with its first observation.
+        id_history = history.setdefault("id", [])
+        if not id_history:
+            id_history.append({"time": entry.get("first_seen") or observed_at, "value": user_id})
+
+        for key, label in labels.items():
+            new_value = snapshot.get(key)
+            # Missing UserFull means Bio has not been loaded; don't treat it as deletion.
+            if key == "bio" and new_value is None:
+                continue
+            if key not in old:
+                if new_value not in (None, "", [], "not_visible_to_this_account"):
+                    changes.append({
+                        "field": label,
+                        "old": None,
+                        "new": new_value,
+                        "kind": "first_observation",
+                    })
+            elif old.get(key) != new_value:
+                changes.append({
+                    "field": label,
+                    "old": old.get(key),
+                    "new": new_value,
+                    "kind": "changed",
+                })
+
+        if changes:
+            entry.setdefault("events", []).append({
+                "time": observed_at,
+                "changes": changes,
+            })
+
+        merged = dict(old)
+        for key, new_value in snapshot.items():
+            if key == "bio" and new_value is None:
+                continue
+            merged[key] = new_value
+
+        entry["current"] = merged
+        entry["id"] = user_id
+        entry["last_seen"] = observed_at
+        entry["visits"] = int(entry.get("visits", 0)) + 1
+        self.save_archive()
+
+    def _activity_from_object(self, candidate):
+        """Resolve an Activity from an Activity, Fragment, View or ContextWrapper."""
+        current = candidate
+        for _ in range(8):
+            if current is None:
+                return None
+
+            # An Activity exposes getWindow(). ContextThemeWrapper does not.
+            try:
+                if current.getWindow() is not None:
+                    return current
+            except Exception:
+                pass
+
+            # Profile menu callbacks may provide a Fragment.
+            try:
+                parent = current.getParentActivity()
+                if parent is not None:
+                    resolved = self._activity_from_object(parent)
+                    if resolved is not None:
+                        return resolved
+            except Exception:
+                pass
+
+            # Settings callbacks provide the clicked Android View.
+            try:
+                next_context = current.getContext()
+                if next_context is not None and next_context is not current:
+                    current = next_context
+                    continue
+            except Exception:
+                pass
+
+            # Unwrap ContextWrapper / ContextThemeWrapper.
+            try:
+                next_context = current.getBaseContext()
+                if next_context is not None and next_context is not current:
+                    current = next_context
+                    continue
+            except Exception:
+                pass
+            return None
+        return None
+
+    def _activity(self, context=None):
+        """Get a usable Activity, preferring the exact settings/menu click context."""
+        if isinstance(context, dict):
+            for key in ("activity", "context", "view"):
+                try:
+                    activity = self._activity_from_object(context.get(key))
+                    if activity is not None:
+                        return activity
+                except Exception:
+                    pass
+            for key in ("fragment", "parent_fragment"):
+                try:
+                    fragment = context.get(key)
+                    activity = self._activity_from_object(fragment)
+                    if activity is not None:
+                        return activity
+                except Exception:
+                    pass
+        else:
+            activity = self._activity_from_object(context)
+            if activity is not None:
+                return activity
+
+        try:
+            from client_utils import get_last_fragment
+            fragment = get_last_fragment()
+            activity = self._activity_from_object(fragment)
+            if activity is not None:
+                return activity
+        except Exception:
+            self.logger.exception("Could not resolve current Android activity")
+        return None
+
+    def _ui_dp(self, context, value):
+        try:
+            from org.telegram.messenger import AndroidUtilities
+            return int(AndroidUtilities.dp(value))
+        except Exception:
+            return int(value)
+
+    def _ui_color(self, key_name, fallback):
+        try:
+            from org.telegram.ui.ActionBar import Theme
+            from android.graphics import Color
+            return int(Theme.getColor(getattr(Theme, key_name)))
+        except Exception:
+            try:
+                from android.graphics import Color
+                return int(Color.parseColor(fallback))
+            except Exception:
+                return -1
+
+    def _ui_palette(self):
+        return {
+            "background": self._ui_color("key_windowBackgroundWhite", "#FFFFFF"),
+            "surface": self._ui_color("key_windowBackgroundGray", "#F2F4F7"),
+            "text": self._ui_color("key_windowBackgroundWhiteBlackText", "#172033"),
+            "muted": self._ui_color("key_windowBackgroundWhiteGrayText2", "#788397"),
+            "accent": self._ui_color("key_windowBackgroundWhiteBlueText", "#4388D6"),
+            "red": self._ui_color("key_text_RedBold", "#D84B4B"),
+        }
+
+    def _rounded_background(self, context, color, radius=16):
+        from android.graphics.drawable import GradientDrawable
+        shape = GradientDrawable()
+        shape.setColor(int(color))
+        shape.setCornerRadius(float(self._ui_dp(context, radius)))
+        return shape
+
+    def _ui_text(self, context, parent, value, size=14, color=None, bold=False, top=0):
+        from android.widget import TextView, LinearLayout
+        from android.graphics import Typeface
+        palette = self._ui_palette()
+        view = TextView(context)
+        view.setText(safe_text(value))
+        view.setTextSize(float(size))
+        view.setTextColor(palette["text"] if color is None else int(color))
+        if bold:
+            view.setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+        try:
+            view.setIncludeFontPadding(False)
+        except Exception:
+            pass
+        params = LinearLayout.LayoutParams(-1, -2)
+        if top:
+            params.topMargin = self._ui_dp(context, top)
+        parent.addView(view, params)
+        return view
+
+    def _ui_card(self, context, parent, color=None, padding=14, radius=15, top=0):
+        from android.widget import LinearLayout
+        palette = self._ui_palette()
+        card = LinearLayout(context)
+        card.setOrientation(LinearLayout.VERTICAL)
+        pad = self._ui_dp(context, padding)
+        card.setPadding(pad, pad, pad, pad)
+        card.setBackground(self._rounded_background(
+            context,
+            palette["surface"] if color is None else color,
+            radius,
+        ))
+        params = LinearLayout.LayoutParams(-1, -2)
+        if top:
+            params.topMargin = self._ui_dp(context, top)
+        params.bottomMargin = self._ui_dp(context, 10)
+        parent.addView(card, params)
+        return card
+
+    def _ui_section(self, context, parent, title):
+        palette = self._ui_palette()
+        return self._ui_text(
+            context, parent, title, size=12, color=palette["muted"],
+            bold=True, top=9,
+        )
+
+    def _ui_screen(self, context):
+        from android.widget import LinearLayout, ScrollView
+        palette = self._ui_palette()
+        content = LinearLayout(context)
+        content.setOrientation(LinearLayout.VERTICAL)
+        pad = self._ui_dp(context, 16)
+        content.setPadding(pad, pad, pad, pad)
+        content.setBackgroundColor(palette["background"])
+        scroll = ScrollView(context)
+        scroll.setFillViewport(False)
+        scroll.setBackgroundColor(palette["background"])
+        scroll.addView(content)
+        return scroll, content
+
+    def _show_view_dialog(self, title, scroll_view, context=None):
+        activity = self._activity(context)
+        if activity is None:
+            self.logger.warning("Cannot show custom history screen: no activity")
+            return
+        try:
+            builder = AlertDialogBuilder(activity)
+            builder.set_title(title)
+            builder.set_view(scroll_view, self._ui_dp(activity, 520))
+            builder.set_negative_button(
+                "Закрыть",
+                lambda dialog, which: dialog.dismiss(),
+            )
+            builder.show()
+            return builder
+        except Exception:
+            self.logger.exception("Could not show custom history screen")
+            return None
+
+    def _ui_field(self, context, parent, label, value):
+        palette = self._ui_palette()
+        card = self._ui_card(context, parent, padding=12, radius=12)
+        self._ui_text(context, card, label, size=12, color=palette["muted"], bold=True)
+        self._ui_text(
+            context, card, self._format_value(value), size=14,
+            color=palette["text"], top=5,
+        )
+
+
+
+    def _ui_button(self, context, parent, title, callback, color=None):
+        from android.widget import Button, LinearLayout
+        from android.graphics import Color
+        palette = self._ui_palette()
+        button = Button(context)
+        button.setText(title)
+        button.setTextSize(13)
+        button.setTextColor(Color.WHITE)
+        try:
+            button.setAllCaps(False)
+        except Exception:
+            pass
+        button.setBackground(self._rounded_background(
+            context, palette["accent"] if color is None else color, 12
+        ))
+        try:
+            button.setPadding(
+                self._ui_dp(context, 12), self._ui_dp(context, 5),
+                self._ui_dp(context, 12), self._ui_dp(context, 5),
+            )
+        except Exception:
+            pass
+        params = LinearLayout.LayoutParams(-2, self._ui_dp(context, 44))
+        params.rightMargin = self._ui_dp(context, 7)
+        parent.addView(button, params)
+        button.setOnClickListener(lambda view: callback())
+        return button
+
+    def _toast(self, context, message, long=True):
+        try:
+            from android.widget import Toast
+            Toast.makeText(
+                context, safe_text(message),
+                Toast.LENGTH_LONG if long else Toast.LENGTH_SHORT,
+            ).show()
+        except Exception:
+            self.logger.info("%s", safe_text(message))
+
+    def _history_value_text(self, key, value):
+        if value is None or value == "" or value == []:
+            return "нет"
+        if key == "username":
+            return safe_text(value)
+        if key == "usernames" and isinstance(value, list):
+            names = []
+            for item in value:
+                if isinstance(item, dict):
+                    name = safe_text(item.get("username", ""))
+                else:
+                    name = safe_text(item)
+                if name:
+                    names.append(name if name.startswith("@") else "@" + name)
+            return ", ".join(names) if names else "нет"
+        if isinstance(value, (dict, list)):
+            try:
+                return json.dumps(value, ensure_ascii=False)
+            except Exception:
+                return safe_text(value)
+        return safe_text(value)
+
+    def _format_exact_time(self, value):
+        raw = safe_text(value)
+        try:
+            parsed = datetime.fromisoformat(raw)
+            return parsed.strftime("%d.%m.%Y %H:%M:%S %z")
+        except Exception:
+            return raw or "дата неизвестна"
+
+    def _ui_history_row(self, context, parent, entry, key, label):
+        from android.widget import HorizontalScrollView, LinearLayout, TextView
+        from android.graphics import Color
+        from android.view import Gravity
+        palette = self._ui_palette()
+        history = (entry.get("field_history", {}) or {}).get(key, [])
+        self._ui_text(context, parent, label, size=13, color=palette["text"], bold=True, top=12)
+        if not history:
+            self._ui_text(context, parent, "нет сохранённых изменений", size=12, color=palette["muted"], top=5)
+            return
+
+        scroller = HorizontalScrollView(context)
+        scroller.setHorizontalScrollBarEnabled(True)
+        scroller.setFillViewport(False)
+        row = LinearLayout(context)
+        row.setOrientation(LinearLayout.HORIZONTAL)
+        row.setPadding(0, self._ui_dp(context, 8), 0, self._ui_dp(context, 5))
+
+        # Newest first: the newest value is the left-most chip.
+        for record in reversed(history):
+            value = self._history_value_text(key, record.get("value"))
+            stamp = self._format_exact_time(record.get("time"))
+            chip = LinearLayout(context)
+            chip.setOrientation(LinearLayout.VERTICAL)
+            chip.setGravity(Gravity.CENTER_VERTICAL)
+            chip.setPadding(
+                self._ui_dp(context, 12), self._ui_dp(context, 10),
+                self._ui_dp(context, 12), self._ui_dp(context, 10),
+            )
+            chip.setBackground(self._rounded_background(context, palette["surface"], 12))
+            chip_params = LinearLayout.LayoutParams(-2, -2)
+            chip_params.rightMargin = self._ui_dp(context, 8)
+            row.addView(chip, chip_params)
+            value_view = TextView(context)
+            value_view.setText(value)
+            value_view.setTextSize(14)
+            value_view.setTextColor(palette["text"])
+            try:
+                value_view.setMaxWidth(self._ui_dp(context, 220))
+            except Exception:
+                pass
+            chip.addView(value_view)
+            date_view = TextView(context)
+            date_view.setText(stamp)
+            date_view.setTextSize(10)
+            date_view.setTextColor(palette["muted"])
+            date_params = LinearLayout.LayoutParams(-2, -2)
+            date_params.topMargin = self._ui_dp(context, 4)
+            chip.addView(date_view, date_params)
+            chip.setClickable(True)
+            chip.setFocusable(True)
+
+            def make_history_click(selected_record, selected_value, selected_label):
+                def on_click(clicked):
+                    text = (
+                        self._format_exact_time(selected_record.get("time")) +
+                        "\n" + self._profile_title(entry) +
+                        "\nID: " + safe_text(entry.get("id")) +
+                        "\n" + selected_label + ": " + selected_value
+                    )
+                    self._toast(context, text, True)
+                return on_click
+            chip.setOnClickListener(make_history_click(record, value, label))
+
+        scroller.addView(row)
+        params = LinearLayout.LayoutParams(-1, -2)
+        parent.addView(scroller, params)
+
+    def _ui_profile_screen(self, entry, context=None):
+        from android.graphics import Color
+        from android.widget import LinearLayout
+        palette = self._ui_palette()
+        activity = self._activity(context)
+        if activity is None:
+            return None
+        context = activity
+        scroll, content = self._ui_screen(context)
+        current = entry.get("current", {})
+
+        hero = self._ui_card(
+            context, content, color=Color.parseColor("#243B5A"),
+            padding=17, radius=18,
+        )
+        header = LinearLayout(context)
+        header.setOrientation(LinearLayout.HORIZONTAL)
+        hero.addView(header)
+        identity = LinearLayout(context)
+        identity.setOrientation(LinearLayout.VERTICAL)
+        identity.setPadding(self._ui_dp(context, 13), 0, 0, 0)
+        header.addView(identity, LinearLayout.LayoutParams(0, -2, 1.0))
+        self._ui_text(
+            context, identity, self._profile_title(entry), size=20,
+            color=Color.WHITE, bold=True,
+        )
+        username = safe_text(current.get("username"))
+        self._ui_text(
+            context, identity,
+            "username: " + username if username else "username: нет",
+            size=13, color=Color.parseColor("#D0DDED"), top=5,
+        )
+        self._ui_text(
+            context, hero, "ID: " + safe_text(entry.get("id")),
+            size=12, color=Color.parseColor("#C5D3E6"), top=12,
+        )
+
+        stats = self._ui_card(context, content, padding=13, radius=14)
+        self._ui_text(context, stats, "Профиль", size=12, color=palette["muted"], bold=True)
+        self._ui_text(context, stats, "Первое наблюдение: " + self._format_exact_time(entry.get("first_seen")), size=12, color=palette["text"], top=7)
+        self._ui_text(context, stats, "Последнее наблюдение: " + self._format_exact_time(entry.get("last_seen")), size=12, color=palette["text"], top=5)
+        self._ui_text(
+            context, stats,
+            "Посещений: " + safe_text(entry.get("visits", 0)) +
+            "   ·   Событий: " + safe_text(len(entry.get("events", []))),
+            size=12, color=palette["accent"], bold=True, top=7,
+        )
+
+        self._ui_section(context, content, "История значений · новое слева")
+        for key, label in (
+            ("username", "Username"),
+            ("phone", "Номер телефона"),
+            ("first_name", "Имя"),
+            ("last_name", "Фамилия"),
+            ("usernames", "Дополнительные username"),
+            ("bio", "О себе"),
+            ("id", "ID пользователя"),
+        ):
+            self._ui_history_row(context, content, entry, key, label)
+
+        self._ui_section(context, content, "Текущие данные")
+        for label, key in (
+            ("Имя", "first_name"),
+            ("Фамилия", "last_name"),
+            ("Username", "username"),
+            ("Телефон", "phone"),
+            ("О себе", "bio"),
+        ):
+            value = current.get(key)
+            if key in ("username", "phone") and not value:
+                value = "нет"
+            self._ui_field(context, content, label, value)
+
+        selected_uid = safe_text(entry.get("id"))
+        delete_card = self._ui_card(context, content, padding=13, radius=13, top=3)
+        self._ui_text(
+            context, delete_card, "Удаление данных",
+            size=13, color=palette["red"], bold=True,
+        )
+        self._ui_text(
+            context, delete_card,
+            "Удалить только историю и индивидуальные экспортные файлы этого пользователя.",
+            size=12, color=palette["muted"], top=5,
+        )
+        self._ui_button(
+            context, delete_card, "Удалить данные этого профиля",
+            lambda: self.confirm_delete_profile_data(selected_uid, context),
+            color=palette["red"],
+        )
+        return scroll
+
+    def _ui_profile_list_screen(self, context=None):
+        from android.graphics import Color
+        from android.widget import LinearLayout
+        palette = self._ui_palette()
+        activity = self._activity(context)
+        if activity is None:
+            return None
+        scroll, content = self._ui_screen(activity)
+        ids = self._sorted_profile_ids()
+
+        hero = self._ui_card(
+            activity, content, color=Color.parseColor("#243B5A"),
+            padding=18, radius=18,
+        )
+        self._ui_text(
+            activity, hero, "Пользователи", size=21,
+            color=Color.WHITE, bold=True,
+        )
+        self._ui_text(
+            activity, hero, safe_text(len(ids)) + " сохранённых профилей",
+            size=13, color=Color.parseColor("#C5D3E6"), top=6,
+        )
+
+        if not ids:
+            empty = self._ui_card(activity, content, padding=16, radius=14)
+            self._ui_text(activity, empty, "Пока никого нет", size=16, color=palette["text"], bold=True)
+            self._ui_text(
+                activity, empty,
+                "Открывай профили пользователей — доступные данные будут сохраняться автоматически.",
+                size=13, color=palette["muted"], top=6,
+            )
+            return scroll
+
+        for uid in ids:
+            entry = self.archive[uid]
+            card = self._ui_card(activity, content, padding=13, radius=14)
+            line = LinearLayout(activity)
+            line.setOrientation(LinearLayout.HORIZONTAL)
+            card.addView(line)
+            info = LinearLayout(activity)
+            info.setOrientation(LinearLayout.VERTICAL)
+            info.setPadding(self._ui_dp(activity, 12), 0, 0, 0)
+            line.addView(info, LinearLayout.LayoutParams(0, -2, 1.0))
+            self._ui_text(info.getContext(), info, self._profile_title(entry), size=16, color=palette["text"], bold=True)
+            current = entry.get("current", {})
+            uname = safe_text(current.get("username"))
+            self._ui_text(activity, info, "username: " + uname if uname else "username: нет", size=12, color=palette["muted"], top=4)
+            self._ui_text(activity, info, "ID: " + safe_text(uid), size=12, color=palette["muted"], top=3)
+            self._ui_text(activity, info, "Изменений: " + safe_text(len(entry.get("events", []))), size=11, color=palette["accent"], top=4)
+            card.setClickable(True)
+            card.setFocusable(True)
+            card.setTag(safe_text(uid))
+
+            def make_profile_click(selected_uid):
+                def on_profile_click(clicked_view):
+                    self.open_profile_details(selected_uid, clicked_view)
+                return on_profile_click
+
+            card.setOnClickListener(make_profile_click(uid))
+        return scroll
+
+
+
+    def _show_message(self, title, message, context=None):
+        activity = self._activity(context)
+        if activity is None:
+            self.logger.warning("Cannot show Profile Inspector dialog: no activity")
+            return
+        try:
+            builder = AlertDialogBuilder(activity)
+            builder.set_title(title)
+            builder.set_message(message)
+            builder.set_positive_button("Закрыть", lambda dialog, which: dialog.dismiss())
+            builder.show()
+        except Exception:
+            self.logger.exception("Could not show dialog")
+
+    def _profile_title(self, entry):
+        current = entry.get("current", {})
+        name = (safe_text(current.get("first_name")) + " " +
+                safe_text(current.get("last_name"))).strip()
+        if not name:
+            name = "Пользователь " + safe_text(entry.get("id"))
+        return name
+
+    def _format_value(self, value):
+        if value is None or value == "":
+            return "—"
+        if isinstance(value, (dict, list)):
+            try:
+                return json.dumps(value, ensure_ascii=False)
+            except Exception:
+                return safe_text(value)
+        return safe_text(value)
+
+    def build_profile_details(self, entry):
+        current = entry.get("current", {})
+        lines = [
+            "ID: " + safe_text(entry.get("id")),
+            "Первое наблюдение: " + safe_text(entry.get("first_seen")),
+            "Последнее наблюдение: " + safe_text(entry.get("last_seen")),
+            "Посещений: " + safe_text(entry.get("visits", 0)),
+            "",
+            "Текущие данные",
+            "Имя: " + self._format_value(current.get("first_name")),
+            "Фамилия: " + self._format_value(current.get("last_name")),
+            "Username: " + self._format_value(current.get("username")),
+            "Другие username: " + self._format_value(current.get("usernames")),
+            "О себе: " + self._format_value(current.get("bio")),
+            "Телефон: " + (safe_text(current.get("phone")) or "нет"),
+            "",
+            "История значений (новые сначала)",
+        ]
+        history_labels = (
+            ("username", "Username"),
+            ("phone", "Номер телефона"),
+            ("first_name", "Имя"),
+            ("last_name", "Фамилия"),
+            ("usernames", "Дополнительные username"),
+            ("bio", "О себе"),
+            ("id", "ID"),
+        )
+        history = entry.get("field_history", {}) or {}
+        for key, label in history_labels:
+            lines.extend(["", label + ":"])
+            records = list(reversed(history.get(key, []) or []))
+            if not records:
+                lines.append("нет")
+            else:
+                for record in records:
+                    lines.append(
+                        "• " + self._history_value_text(key, record.get("value")) +
+                        " — " + safe_text(record.get("time"))
+                    )
+
+        lines.extend(["", "События изменений"])
+        events = entry.get("events", [])
+        if not events:
+            lines.append("После первого наблюдения изменений пока нет.")
+        else:
+            for event in reversed(events):
+                lines.extend(["", "[" + safe_text(event.get("time")) + "]"])
+                for change in event.get("changes", []):
+                    lines.append(
+                        "• " + safe_text(change.get("field")) + ": " +
+                        self._format_value(change.get("old")) + " → " +
+                        self._format_value(change.get("new"))
+                    )
+        return "\n".join(lines)
+    def open_profile_details(self, user_id, context=None):
+        entry = self.archive.get(safe_text(user_id))
+        if not entry:
+            self._show_message(
+                "Пользователь",
+                "Для этого профиля пока нет сохранённых данных. Открой профиль ещё раз после загрузки информации.",
+                context,
+            )
+            return
+        view = self._ui_profile_screen(entry, context)
+        if view is None:
+            self._show_message(
+                self._profile_title(entry),
+                self.build_profile_details(entry),
+                context,
+            )
+            return
+        self._show_view_dialog(self._profile_title(entry), view, context)
+
+    def _profile_id_from_context(self, context):
+        try:
+            user = context.get("user") if context else None
+            full = context.get("userFull") if context else None
+            fragment = context.get("fragment") if context else None
+
+            if user is None and fragment is not None:
+                user, extracted_full = extract_user_and_full(fragment, [])
+                if full is None:
+                    full = extracted_full
+
+            if user is not None:
+                self.capture_user(user, full)
+                user_id = obj_value(user, "id", None)
+                if user_id is not None:
+                    return safe_text(user_id)
+
+            user_id = None
+            if context:
+                user_id = context.get("userId") or context.get("user_id")
+            if user_id is not None:
+                try:
+                    from org.telegram.messenger import UserConfig, MessagesController
+                    account = context.get("account", UserConfig.selectedAccount)
+                    candidate = MessagesController.getInstance(account).getUser(int(user_id))
+                    if candidate is not None:
+                        self.capture_user(candidate, full)
+                except Exception:
+                    pass
+                return safe_text(user_id)
+        except Exception:
+            self.logger.exception("Could not resolve current profile")
+        return ""
+
+    def open_current_profile_history(self, context):
+        try:
+            user_id = self._profile_id_from_context(context)
+            if user_id:
+                self.open_profile_details(user_id, context)
+            else:
+                self._show_message(
+                    "Пользователь",
+                    "Не удалось определить открытый профиль. Попробуй открыть меню профиля ещё раз после загрузки данных.",
+                    context,
+                )
+        except Exception:
+            self.logger.exception("Could not open current profile history")
+
+    def _sorted_profile_ids(self):
+        return sorted(
+            self.archive.keys(),
+            key=lambda uid: self._profile_title(self.archive[uid]).lower(),
+        )
+
+    def open_all_profiles(self, context=None):
+        try:
+            view = self._ui_profile_list_screen(context)
+            if view is None:
+                self._show_message("Пользователи", "Не удалось открыть список пользователей.", context)
+                return
+            builder = self._show_view_dialog("Пользователи", view, context)
+            if builder is None:
+                return
+            # The profile cards are clickable; this small bridge keeps their callbacks
+            # attached to the currently displayed dialog.
+            # Rebuild the list with click listeners when a valid activity is available.
+            activity = self._activity(context)
+            if activity is None:
+                return
+            # Attach listeners to the profile cards in display order.
+            # The screen is a ScrollView -> content -> hero -> profile cards.
+            try:
+                content = view.getChildAt(0)
+                ids = self._sorted_profile_ids()
+                for index, uid in enumerate(ids):
+                    card = content.getChildAt(index + 1)
+                    def make_click(selected_uid):
+                        def on_click(clicked_view):
+                            builder.dismiss()
+                            self.open_profile_details(selected_uid, context)
+                        return on_click
+                    card.setClickable(True)
+                    card.setOnClickListener(make_click(uid))
+            except Exception:
+                self.logger.exception("Could not attach profile list click handlers")
+        except Exception:
+            self.logger.exception("Could not open all profiles")
+
+    def open_all_from_settings(self, view=None):
+        # ui.settings.Text.on_click receives the clicked Android View.
+        # Preserve it so _activity() can resolve the Activity from view.getContext().
+        try:
+            self.open_all_profiles(view)
+        except Exception:
+            self.logger.exception("History settings button failed")
+            self._show_message(
+                "История профилей",
+                "Не удалось открыть список пользователей. Подробности записаны в журнал плагина.",
+                view,
+            )
+
+    def export_from_settings(self, view=None):
+        # Do not discard the clicked View: the export dialog needs its Activity.
+        try:
+            self.open_all_data_export(view)
+        except Exception:
+            self.logger.exception("Full-data export settings button failed")
+            self._show_message(
+                "Экспорт всех сохранённых данных",
+                "Не удалось открыть экран экспорта. Подробности записаны в журнал плагина.",
+                view,
+            )
+
+    def _context_from_view(self, value=None):
+        """Return an Android Context when a settings callback supplies a View."""
+        if value is None:
+            return None
+        try:
+            context = value.getContext()
+            if context is not None:
+                return context
+        except Exception:
+            pass
+        return value
+
+    def copy_all_data(self, context=None):
+        resolved_context = self._context_from_view(context)
+        try:
+            from android.content import ClipData
+            if resolved_context is None:
+                resolved_context = self._activity()
+            if resolved_context is None:
+                raise RuntimeError("Android Context is unavailable")
+            clipboard = resolved_context.getSystemService("clipboard")
+            if clipboard is None:
+                raise RuntimeError("Clipboard service is unavailable")
+            clip = ClipData.newPlainText("Profile Inspector", self.build_export_text())
+            clipboard.setPrimaryClip(clip)
+            self._toast(resolved_context, "Данные скопированы в буфер обмена", False)
+        except Exception:
+            self.logger.exception("Could not copy profile data")
+            self._show_message("Ошибка", "Не удалось скопировать данные.", resolved_context)
+
+
+
+    def _share_fragment(self):
+        """Get the current Telegram fragment using the SDK's supported helper."""
+        try:
+            from client_utils import get_last_fragment
+            return get_last_fragment()
+        except Exception:
+            self.logger.exception("Could not get current fragment for TXT sharing")
+            return None
+
+    def _is_share_activity(self, candidate):
+        """Reject settings wrapper objects such as TextCell; accept a real Activity only."""
+        if candidate is None:
+            return False
+        try:
+            resolver = candidate.getContentResolver()
+            starter = getattr(candidate, "startActivity", None)
+            return resolver is not None and callable(starter)
+        except Exception:
+            return False
+
+    def _share_activity(self, clicked_context=None, fragment=None):
+        """Resolve a real Android Activity; never treat a settings TextCell as Context."""
+        # A native Android button may explicitly pass its Activity. Settings Text
+        # callbacks pass TextCell, which fails the strict Activity check below.
+        if self._is_share_activity(clicked_context):
+            return clicked_context
+
+        current_fragment = fragment or self._share_fragment()
+        if current_fragment is not None:
+            try:
+                activity = current_fragment.getParentActivity()
+                if self._is_share_activity(activity):
+                    return activity
+            except Exception:
+                self.logger.exception("Could not resolve parent Activity from current fragment")
+        return None
+
+    def _share_feedback(self, message, error=False, fragment=None, activity=None):
+        """Show feedback even when a settings-dialog Activity cannot be resolved."""
+        try:
+            from ui.bulletin import BulletinHelper
+            current_fragment = fragment or self._share_fragment()
+            if error:
+                BulletinHelper.show_error(safe_text(message), current_fragment)
+            else:
+                BulletinHelper.show_success(safe_text(message), current_fragment)
+            return
+        except Exception:
+            self.logger.exception("Could not show TXT share bulletin")
+        try:
+            from android.widget import Toast
+            context = activity or self._share_activity(None, fragment)
+            if context is not None:
+                Toast.makeText(context, safe_text(message), Toast.LENGTH_LONG).show()
+        except Exception:
+            self.logger.info("TXT share status: %s", safe_text(message))
+
+    def share_all_data_txt(self, context=None):
+        """Create a UTF-8 TXT file in Downloads and launch Android's share chooser."""
+        uri = None
+        fragment = self._share_fragment()
+        # Do not pass the setting callback object through as a Context. In exteraGram
+        # the callback parameter is a TextCell wrapper, not an Android Activity/View.
+        activity = self._share_activity(context, fragment)
+        resolver = None
+        try:
+            if activity is None:
+                raise RuntimeError("Не удалось получить Activity из текущего экрана Telegram")
+
+            # MediaStore Downloads is the Android 10+ scoped-storage API. It avoids
+            # FileProvider, custom authorities and broad storage permissions.
+            from android.content import ContentValues, Intent, ClipData
+            from android.provider import MediaStore
+            from android.os import Build
+            from java.io import OutputStreamWriter
+
+            api_level = int(Build.VERSION.SDK_INT)
+            if api_level < 29:
+                raise RuntimeError("Для отправки TXT через системное хранилище требуется Android 10 или новее")
+
+            export_text = self.build_export_text()
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            filename = "ProfileInspector_export_%s.txt" % stamp
+
+            values = ContentValues()
+            values.put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
+            values.put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
+            values.put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/Profile Inspector")
+
+            resolver = activity.getContentResolver()
+            uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            if uri is None:
+                raise RuntimeError("MediaStore не создал TXT-файл в папке Загрузки")
+
+            stream = resolver.openOutputStream(uri)
+            if stream is None:
+                raise RuntimeError("Не удалось открыть созданный TXT-файл для записи")
+            writer = None
+            try:
+                writer = OutputStreamWriter(stream, "UTF-8")
+                writer.write(export_text)
+                writer.flush()
+            finally:
+                if writer is not None:
+                    writer.close()
+                else:
+                    stream.close()
+
+            # Attach URI in both EXTRA_STREAM and ClipData. Many Android share
+            # targets rely on ClipData to receive the temporary read permission.
+            intent = Intent(Intent.ACTION_SEND)
+            intent.setType("text/plain")
+            intent.putExtra(Intent.EXTRA_SUBJECT, "Profile Inspector — полный экспорт")
+            intent.putExtra(Intent.EXTRA_STREAM, uri)
+            try:
+                intent.setClipData(ClipData.newRawUri(filename, uri))
+            except Exception:
+                intent.setClipData(ClipData.newUri(resolver, filename, uri))
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+
+            chooser = Intent.createChooser(intent, "Поделиться TXT-файлом")
+            chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+
+            # Settings-row and Android-button callbacks are invoked from the UI.
+            # Launch directly here so failures are caught in this same callback,
+            # rather than disappearing inside a deferred runnable.
+            activity.startActivity(chooser)
+            self._share_feedback(
+                "TXT-файл создан. Выбери приложение для отправки.",
+                False, fragment, activity,
+            )
+            return True
+
+        except Exception as exc:
+            self.logger.exception("Could not create or share TXT export")
+            if uri is not None and resolver is not None:
+                # Remove only the unfinished file. A file is retained once the
+                # chooser has been launched successfully.
+                try:
+                    resolver.delete(uri, None, None)
+                except Exception:
+                    pass
+            self._share_feedback(
+                "TXT не отправлен: " + safe_text(exc)[:180],
+                True, fragment, activity,
+            )
+            return False
+
+    def share_all_data(self, context=None):
+        """Backward-compatible entry point: share the TXT version."""
+        self.share_all_data_txt(context)
+
+
+    def _on_share_txt_data_setting(self, view=None):
+        # exteraGram passes a TextCell here, not an Android Context. Ignore it and
+        # obtain the Activity only from get_last_fragment().getParentActivity().
+        self.logger.info("TXT share settings row clicked")
+        self.share_all_data_txt(None)
+
+    def _ui_export_screen(self, context=None):
+        from android.graphics import Color
+        from android.widget import LinearLayout, TextView
+        palette = self._ui_palette()
+        activity = self._activity(context)
+        if activity is None:
+            return None
+        scroll, content = self._ui_screen(activity)
+        hero = self._ui_card(activity, content, color=Color.parseColor("#243B5A"), padding=17, radius=18)
+        self._ui_text(activity, hero, "Все сохранённые данные", size=19, color=Color.WHITE, bold=True)
+        self._ui_text(
+            activity, hero,
+            safe_text(len(self.archive)) + " пользователей · полный журнал изменений",
+            size=12, color=Color.parseColor("#C5D3E6"), top=6,
+        )
+
+        actions = self._ui_card(activity, content, padding=12, radius=14)
+        button_row = LinearLayout(activity)
+        button_row.setOrientation(LinearLayout.VERTICAL)
+        actions.addView(button_row)
+        copy_button = self._ui_button(
+            activity, button_row, "Скопировать данные в буфер",
+            lambda: self.copy_all_data(activity),
+        )
+        share_txt_button = self._ui_button(
+            activity, button_row, "Поделиться TXT-файлом",
+            lambda: self.share_all_data_txt(activity),
+        )
+        for action_button in (copy_button, share_txt_button):
+            params = action_button.getLayoutParams()
+            params.width = -1
+            params.rightMargin = 0
+            action_button.setLayoutParams(params)
+
+        preview = self._ui_card(activity, content, padding=13, radius=14)
+        self._ui_text(activity, preview, "Полный журнал", size=14, color=palette["text"], bold=True)
+        text = TextView(activity)
+        text.setText(self.build_export_text())
+        text.setTextSize(11)
+        text.setTextColor(palette["text"])
+        text.setTextIsSelectable(True)
+        text.setPadding(0, self._ui_dp(activity, 10), 0, 0)
+        preview.addView(text, LinearLayout.LayoutParams(-1, -2))
+        return scroll
+    def open_all_data_export(self, context=None):
+        activity = self._activity(context)
+        if activity is None:
+            self.logger.error("No Activity available for full-data export screen")
+            self._show_message(
+                "Экспорт всех сохранённых данных",
+                "Не удалось получить окно приложения. Открой настройки плагина ещё раз и повтори нажатие.",
+                context,
+            )
+            return
+        view = self._ui_export_screen(activity)
+        if view is None:
+            self._show_message(
+                "Экспорт всех сохранённых данных",
+                "Не удалось создать экран экспорта.",
+                activity,
+            )
+            return
+        self._show_view_dialog("Экспорт всех сохранённых данных", view, activity)
+
+    def build_profile_export_text(self, entry):
+        lines = [
+            "Profile Inspector — экспорт профиля",
+            "Дата экспорта: " + now_text(),
+            "Профиль: " + self._profile_title(entry),
+            "id: " + safe_text(entry.get("id")),
+            "",
+            self.build_profile_details(entry),
+            "",
+            "Примечание: сохранены только сведения, которые клиент передал плагину при посещении профиля.",
+        ]
+        return "\n".join(lines)
+
+    def export_profile_from_menu(self, context):
+        try:
+            user_id = self._profile_id_from_context(context)
+            entry = self.archive.get(user_id) if user_id else None
+            if entry is None:
+                self._show_message(
+                    "Экспорт профиля",
+                    "Для этого профиля пока нет сохранённых данных. Открой его и дождись загрузки информации, затем повтори экспорт.",
+                    context,
+                )
+                return
+
+            ensure_dir_exists(self.export_dir)
+            filename = (
+                "ProfileInspector_" + safe_text(user_id) + "_" +
+                datetime.now().strftime("%Y%m%d_%H%M%S") + ".txt"
+            )
+            path = os.path.join(self.export_dir, filename)
+            write_file(path, self.build_profile_export_text(entry))
+            self._show_message(
+                "Экспорт профиля завершён",
+                "Файл сохранён в папку Exports:\n" + path,
+                context,
+            )
+        except Exception:
+            self.logger.exception("Profile export failed")
+            self._show_message(
+                "Ошибка экспорта",
+                "Не удалось создать файл профиля. Подробности доступны в журнале плагина.",
+                context,
+            )
+
+    def confirm_clear_all_data(self, view=None):
+        activity = self._activity(view)
+        dialog_context = self._context_from_view(view) or activity
+        if dialog_context is None:
+            self.logger.warning("Cannot confirm data deletion: no Android context")
+            return
+        try:
+            builder = AlertDialogBuilder(dialog_context)
+            builder.set_title("Очистить все данные?")
+            builder.set_message(
+                "Будут удалены все сохранённые профили, история изменений и ранее созданные файлы экспортов.\n\nЭто действие нельзя отменить."
+            )
+            builder.set_positive_button(
+                "Очистить всё",
+                lambda dialog, which: self.clear_all_data(dialog),
+            )
+            builder.set_negative_button(
+                "Отмена",
+                lambda dialog, which: dialog.dismiss(),
+            )
+            try:
+                builder.make_button_red(AlertDialogBuilder.BUTTON_POSITIVE)
+            except Exception:
+                pass
+            builder.show()
+        except Exception:
+            self.logger.exception("Could not show clear-data confirmation")
+
+    def confirm_delete_profile_data(self, user_id, view=None):
+        """Ask before removing one person's archive entry and export files."""
+        uid = safe_text(user_id)
+        entry = self.archive.get(uid)
+        if not entry:
+            self._show_message("Удаление профиля", "Этот профиль уже отсутствует в архиве.", view)
+            return
+        activity = self._activity(view)
+        if activity is None:
+            self.logger.warning("Cannot confirm single-profile deletion: no Activity")
+            self._show_message("Удаление профиля", "Не удалось открыть подтверждение удаления.", view)
+            return
+        try:
+            builder = AlertDialogBuilder(activity)
+            builder.set_title("Удалить данные профиля?")
+            builder.set_message(
+                "Будут удалены данные пользователя «" + self._profile_title(entry) + "» (ID: " + uid + ").\n\n"
+                "Удалятся история изменений и индивидуальные TXT-экспорты.\n"
+                "Остальные профили останутся без изменений."
+            )
+            builder.set_positive_button(
+                "Удалить профиль",
+                lambda dialog, which, selected_uid=uid: self.delete_profile_data(selected_uid, dialog, activity),
+            )
+            builder.set_negative_button("Отмена", lambda dialog, which: dialog.dismiss())
+            try:
+                builder.make_button_red(AlertDialogBuilder.BUTTON_POSITIVE)
+            except Exception:
+                pass
+            builder.show()
+        except Exception:
+            self.logger.exception("Could not show single-profile deletion confirmation")
+            self._show_message("Удаление профиля", "Не удалось открыть подтверждение удаления.", activity)
+
+    def delete_profile_data(self, user_id, dialog=None, context=None):
+        """Delete only one selected user's archive and files; preserve every other user."""
+        uid = safe_text(user_id)
+        try:
+            if dialog is not None:
+                try:
+                    dialog.dismiss()
+                except Exception:
+                    pass
+            entry = self.archive.get(uid)
+            if entry is None:
+                self._show_message("Удаление профиля", "Этот профиль уже отсутствует в архиве.", context)
+                return
+
+            title = self._profile_title(entry)
+            self.archive.pop(uid, None)
+
+            # Remove only per-profile TXT exports; leave full-history exports untouched.
+            prefix = "ProfileInspector_" + uid + "_"
+            if os.path.isdir(self.export_dir):
+                for filename in os.listdir(self.export_dir):
+                    if filename.startswith(prefix) and filename.lower().endswith(".txt"):
+                        path = os.path.join(self.export_dir, filename)
+                        if os.path.isfile(path):
+                            try:
+                                os.remove(path)
+                            except Exception:
+                                self.logger.exception("Could not remove profile export: %s", filename)
+
+            if not self.save_archive():
+                raise RuntimeError("Could not save archive after profile deletion")
+            self._show_message(
+                "Данные профиля удалены",
+                "Данные пользователя «" + title + "» (ID: " + uid + ") удалены. Остальные профили сохранены.",
+                context,
+            )
+        except Exception:
+            self.logger.exception("Could not delete profile data for %s", uid)
+            self._show_message(
+                "Ошибка удаления",
+                "Не удалось полностью удалить данные этого профиля. Подробности записаны в журнал плагина.",
+                context,
+            )
+
+    def clear_all_data(self, dialog=None):
+        try:
+            if dialog is not None:
+                try:
+                    dialog.dismiss()
+                except Exception:
+                    pass
+            self.archive = {}
+            if os.path.isdir(self.archive_dir):
+                shutil.rmtree(self.archive_dir)
+            ensure_dir_exists(self.archive_dir)
+            ensure_dir_exists(self.export_dir)
+            if not self.save_archive():
+                raise RuntimeError("Could not write the empty archive")
+            self._show_message(
+                "Данные очищены",
+                "История профилей и все файлы экспортов удалены.",
+            )
+        except Exception:
+            self.logger.exception("Could not clear plugin data")
+            self._show_message(
+                "Ошибка очистки",
+                "Не удалось полностью очистить данные. Подробности доступны в журнале плагина.",
+            )
+
+    def build_export_text(self):
+        lines = [
+            "Profile Inspector — полная история профилей",
+            "Автор плагина: Arenty",
+            "Дата экспорта: " + now_text(),
+            "Всего профилей: " + safe_text(len(self.archive)),
+            "",
+            "Архив содержит только сведения, которые клиент передал плагину "
+            "во время посещения профилей.",
+            "=" * 78,
+            "",
+        ]
+
+        if not self.archive:
+            lines.append("Архив пуст.")
+            return "\n".join(lines)
+
+        for uid in self._sorted_profile_ids():
+            entry = self.archive[uid]
+            lines.extend([
+                "#" * 78,
+                self._profile_title(entry),
+                "id: " + safe_text(uid),
+                "Первое наблюдение: " + safe_text(entry.get("first_seen")),
+                "Последнее наблюдение: " + safe_text(entry.get("last_seen")),
+                "Зафиксировано заходов/обновлений: " + safe_text(entry.get("visits", 0)),
+                "",
+                self.build_profile_details(entry),
+                "",
+            ])
+
+        lines.extend([
+            "=" * 78,
+            "Примечания",
+            "• История начинается с первого наблюдения после установки плагина.",
+            "• Изменения между посещениями обнаруживаются при следующем открытии профиля.",
+            "• Если Telegram ещё не загрузил UserFull, Bio в этом посещении не обновляется.",
+            "• Пустой телефон означает, что номер не был доступен в переданном клиентом объекте; "
+            "это не доказывает причину его отсутствия.",
+            "• Плагин не получает скрытые данные и не обращается к сторонним базам.",
+        ])
+        return "\n".join(lines)
+
+    def export_all_history(self, context=None):
+        # Compatibility entry point; full exports are copied/shared from the visual screen.
+        self.open_all_data_export(context)
+
+    def _setting_record_click(self, user_id, field_key, field_label, record):
+        """Create a native settings-row callback for one historical value."""
+        def on_click(view):
+            entry = self.archive.get(safe_text(user_id), {})
+            value = self._history_value_text(field_key, record.get("value"))
+            message = (
+                self._format_exact_time(record.get("time")) +
+                "\n" + self._profile_title(entry) +
+                "\nID: " + safe_text(user_id) +
+                "\n" + field_label + ": " + value
+            )
+            self._toast(self._context_from_view(view), message, True)
+        return on_click
+
+
+
+    def _create_profile_settings_page(self, user_id):
+        """Build a profile page using only the SDK's native settings rows."""
+        uid = safe_text(user_id)
+        entry = self.archive.get(uid)
+        if not entry:
+            return [
+                Header(text="Профиль"),
+                Text(text="Профиль больше не найден", subtext="Обнови список сохранённых профилей."),
+            ]
+
+        current = entry.get("current", {}) or {}
+        items = [
+            Header(text=self._profile_title(entry)),
+            Text(text="ID пользователя", subtext=uid, icon="msg_recent"),
+            Text(
+                text="Текущий username",
+                subtext=safe_text(current.get("username")) or "нет",
+                icon="msg_recent",
+            ),
+            Text(
+                text="Текущий номер",
+                subtext=safe_text(current.get("phone")) or "нет",
+                icon="msg_recent",
+            ),
+            Text(
+                text="Имя и фамилия",
+                subtext=(safe_text(current.get("first_name")) + " " + safe_text(current.get("last_name"))).strip() or "нет",
+            ),
+            Text(text="О себе", subtext=safe_text(current.get("bio")) or "нет"),
+            Header(text="История значений · новые сверху"),
+        ]
+
+        history_fields = (
+            ("username", "Username"),
+            ("phone", "Номер телефона"),
+            ("first_name", "Имя"),
+            ("last_name", "Фамилия"),
+            ("usernames", "Дополнительные username"),
+            ("bio", "О себе"),
+            ("id", "ID пользователя"),
+        )
+        history = entry.get("field_history", {}) or {}
+        for key, label in history_fields:
+            items.append(Header(text=label))
+            records = list(reversed(history.get(key, []) or []))
+            if not records:
+                items.append(Text(text="Нет сохранённых значений"))
+                continue
+            for record in records:
+                value = self._history_value_text(key, record.get("value"))
+                items.append(Text(
+                    text=value,
+                    subtext=self._format_exact_time(record.get("time")),
+                    icon="msg_recent",
+                    on_click=self._setting_record_click(uid, key, label, record),
+                ))
+
+        items.extend([
+            Header(text="Управление профилем"),
+            Text(
+                text="Удалить данные этого профиля",
+                subtext="Удалить только историю и индивидуальные экспорты этого пользователя.",
+                icon="msg_delete",
+                red=True,
+                on_click=lambda view, selected_uid=uid: self.confirm_delete_profile_data(selected_uid, view),
+            ),
+        ])
+        return items
+
+    def _create_history_settings_page(self):
+        """Native SDK sub-page: no custom Android View is embedded in settings."""
+        try:
+            ids = self._sorted_profile_ids()
+            items = [Header(text="Сохранённые профили")]
+            if not ids:
+                items.append(Text(
+                    text="Пока нет сохранённых профилей",
+                    subtext="Открывай профили пользователей — доступные данные будут сохраняться автоматически.",
+                ))
+                return items
+
+            for uid in ids:
+                entry = self.archive.get(uid, {})
+                current = entry.get("current", {}) or {}
+                username = safe_text(current.get("username")) or "нет"
+                subtitle = "username: " + username + " · ID: " + safe_text(uid)
+                items.append(Text(
+                    text=self._profile_title(entry),
+                    subtext=subtitle,
+                    icon="msg_recent",
+                    create_sub_fragment=lambda selected_uid=uid: self._create_profile_settings_page(selected_uid),
+                ))
+            return items
+        except Exception as exc:
+            self.logger.exception("Could not build history settings sub-page")
+            return [
+                Header(text="Сохранённые профили"),
+                Text(text="Ошибка при создании списка: " + safe_text(exc)),
+            ]
+
+    def _on_copy_all_data_setting(self, view):
+        self.copy_all_data(view)
+
+    def _on_share_all_data_setting(self, view=None):
+        self.share_all_data_txt(None)
+
+    def _create_export_settings_page(self):
+        """Native settings page with TXT sharing and clipboard copy only."""
+        try:
+            items = [
+                Header(text="Экспорт всех сохранённых данных"),
+                Text(
+                    text="Скопировать данные в буфер",
+                    subtext="Скопировать полный журнал всех профилей и изменений.",
+                    icon="msg_copy",
+                    on_click=self._on_copy_all_data_setting,
+                ),
+                Text(
+                    text="Поделиться TXT-файлом",
+                    subtext="Создать TXT в Загрузках и открыть системное меню отправки файла.",
+                    icon="msg_share",
+                    on_click=self._on_share_txt_data_setting,
+                ),
+                Header(text="Полный журнал · " + safe_text(len(self.archive)) + " профилей"),
+            ]
+            ids = self._sorted_profile_ids()
+            if not ids:
+                items.append(Text(text="Архив пуст"))
+                return items
+            for uid in ids:
+                entry = self.archive.get(uid, {})
+                current = entry.get("current", {}) or {}
+                subtitle = (
+                    "ID: " + safe_text(uid) +
+                    " · username: " + (safe_text(current.get("username")) or "нет") +
+                    " · событий: " + safe_text(len(entry.get("events", []) or []))
+                )
+                items.append(Text(
+                    text=self._profile_title(entry),
+                    subtext=subtitle,
+                    icon="msg_recent",
+                    create_sub_fragment=lambda selected_uid=uid: self._create_profile_settings_page(selected_uid),
+                ))
+            return items
+        except Exception as exc:
+            self.logger.exception("Could not build export settings sub-page")
+            return [
+                Header(text="Экспорт всех сохранённых данных"),
+                Text(text="Ошибка при создании экрана экспорта: " + safe_text(exc)),
+            ]
+    def _on_clear_data_setting(self, view):
+        self.confirm_clear_all_data(view)
+
+    def _create_clear_settings_page(self):
+        """Native SDK page; the destructive action itself is a native Text row."""
+        return [
+            Header(text="Управление данными"),
+            Text(
+                text="Очистить все данные",
+                subtext="Удалить сохранённые профили, историю и экспортные файлы.",
+                icon="msg_delete",
+                red=True,
+                on_click=self._on_clear_data_setting,
+            ),
+        ]
+
+    def create_settings(self):
+        return [
+            Header(text="Profile Inspector"),
+            Text(
+                text="История профилей",
+                subtext="Показать сохранённые изменения",
+                icon="msg_recent",
+                create_sub_fragment=self._create_history_settings_page,
+            ),
+            Text(
+                text="Экспорт всех сохранённых данных",
+                subtext="Скопировать журнал в буфер или поделиться TXT-файлом.",
+                icon="msg_share",
+                create_sub_fragment=self._create_export_settings_page,
+            ),
+            Header(text="Управление данными"),
+            Text(
+                text="Очистить все данные",
+                subtext="Удалить сохранённые профили, историю и экспортные файлы.",
+                icon="msg_delete",
+                red=True,
+                create_sub_fragment=self._create_clear_settings_page,
+            ),
+        ]
+
