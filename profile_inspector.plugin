@@ -22,7 +22,7 @@ __id__ = "profile_inspector"
 __name__ = "Profile Inspector"
 __description__ = "Автоматически сохраняет изменения профилей и показывает визуальную историю."
 __author__ = "Arenty"
-__version__ = "1.3.10"
+__version__ = "1.3.11"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=13.1.1"
 __sdk_version__ = ">=1.4.4.3"
@@ -1130,7 +1130,10 @@ class ProfileInspectorPlugin(BasePlugin):
                 context,
             )
             return
-        self._show_view_dialog(self._profile_title(entry), view, context)
+        shown = self._show_view_dialog(self._profile_title(entry), view, context)
+        if shown is not None:
+            self._active_profile_dialog = shown
+            self._active_profile_dialog_uid = safe_text(user_id)
 
     def _profile_id_from_context(self, context):
         try:
@@ -1573,59 +1576,128 @@ class ProfileInspectorPlugin(BasePlugin):
         except Exception:
             self.logger.exception("Could not show clear-data confirmation")
 
+    def _run_delete_ui_action(self, callback):
+        """Run a settings action on Android's UI thread, with a safe fallback."""
+        try:
+            from android_utils import run_on_ui_thread
+            run_on_ui_thread(callback)
+        except Exception:
+            self.logger.exception("Could not schedule profile deletion UI action")
+            try:
+                callback()
+            except Exception:
+                self.logger.exception("Profile deletion UI action failed")
+
+    def _activity_for_delete(self, clicked_object=None):
+        """Use the same strict Activity resolver as TXT sharing; TextCell is not Context."""
+        fragment = self._share_fragment()
+        return self._share_activity(clicked_object, fragment)
+
+    def _make_delete_profile_click(self, user_id):
+        """Use a tolerant SDK callback signature for a profile settings row."""
+        uid = safe_text(user_id)
+
+        def on_click(*callback_args):
+            clicked = callback_args[0] if callback_args else None
+            self.logger.info("Single-profile delete row clicked: user_id=%s", uid)
+            self.confirm_delete_profile_data(uid, clicked)
+
+        return on_click
+
     def confirm_delete_profile_data(self, user_id, view=None):
         """Ask before removing one person's archive entry and export files."""
         uid = safe_text(user_id)
-        entry = self.archive.get(uid)
-        if not entry:
-            self._show_message("Удаление профиля", "Этот профиль уже отсутствует в архиве.", view)
-            return
-        activity = self._activity(view)
-        if activity is None:
-            self.logger.warning("Cannot confirm single-profile deletion: no Activity")
-            self._show_message("Удаление профиля", "Не удалось открыть подтверждение удаления.", view)
-            return
-        try:
-            builder = AlertDialogBuilder(activity)
-            builder.set_title("Удалить данные профиля?")
-            builder.set_message(
-                "Будут удалены данные пользователя «" + self._profile_title(entry) + "» (ID: " + uid + ").\n\n"
-                "Удалятся история изменений и индивидуальные TXT-экспорты.\n"
-                "Остальные профили останутся без изменений."
-            )
-            builder.set_positive_button(
-                "Удалить профиль",
-                lambda dialog, which, selected_uid=uid: self.delete_profile_data(selected_uid, dialog, activity),
-            )
-            builder.set_negative_button("Отмена", lambda dialog, which: dialog.dismiss())
+
+        def show_confirmation():
+            entry = self.archive.get(uid)
+            if not entry:
+                self._show_message(
+                    "Удаление профиля",
+                    "Этот профиль уже отсутствует в архиве.",
+                    self._activity_for_delete(view),
+                )
+                return
+
+            activity = self._activity_for_delete(view)
+            if activity is None:
+                self.logger.error("Cannot confirm single-profile deletion: Activity is unavailable")
+                try:
+                    from ui.bulletin import BulletinHelper
+                    BulletinHelper.show_error("Не удалось получить окно приложения для удаления профиля")
+                except Exception:
+                    pass
+                return
+
             try:
-                builder.make_button_red(AlertDialogBuilder.BUTTON_POSITIVE)
-            except Exception:
-                pass
-            builder.show()
-        except Exception:
-            self.logger.exception("Could not show single-profile deletion confirmation")
-            self._show_message("Удаление профиля", "Не удалось открыть подтверждение удаления.", activity)
+                builder = AlertDialogBuilder(activity)
+                builder.set_title("Удалить данные профиля?")
+                builder.set_message(
+                    "Будут удалены данные пользователя «" + self._profile_title(entry) + "» (ID: " + uid + ").\n\n"
+                    "Удалятся история изменений и индивидуальные TXT-экспорты.\n"
+                    "Остальные профили останутся без изменений."
+                )
+
+                def on_confirm(dialog_builder, which):
+                    self.delete_profile_data(uid, dialog_builder, activity)
+
+                def on_cancel(dialog_builder, which):
+                    dialog_builder.dismiss()
+
+                builder.set_positive_button("Удалить профиль", on_confirm)
+                builder.set_negative_button("Отмена", on_cancel)
+                try:
+                    builder.make_button_red(AlertDialogBuilder.BUTTON_POSITIVE)
+                except Exception:
+                    pass
+                builder.show()
+            except Exception as exc:
+                self.logger.exception("Could not show single-profile deletion confirmation")
+                self._show_message(
+                    "Удаление профиля",
+                    "Не удалось открыть подтверждение: " + safe_text(exc),
+                    activity,
+                )
+
+        self._run_delete_ui_action(show_confirmation)
+
+    def _show_delete_result(self, message, success=True, context=None):
+        fragment = self._share_fragment()
+        activity = self._share_activity(context, fragment)
+        self._share_feedback(
+            message,
+            error=not success,
+            fragment=fragment,
+            activity=activity,
+        )
 
     def delete_profile_data(self, user_id, dialog=None, context=None):
-        """Delete only one selected user's archive and files; preserve every other user."""
+        """Delete only one selected user's archive entry and its individual TXT exports."""
         uid = safe_text(user_id)
         try:
             if dialog is not None:
                 try:
                     dialog.dismiss()
                 except Exception:
-                    pass
+                    self.logger.exception("Could not dismiss profile deletion confirmation")
+
             entry = self.archive.get(uid)
             if entry is None:
-                self._show_message("Удаление профиля", "Этот профиль уже отсутствует в архиве.", context)
-                return
+                self._show_delete_result("Этот профиль уже отсутствует в архиве.", False, context)
+                return False
 
             title = self._profile_title(entry)
-            self.archive.pop(uid, None)
+            previous_archive = self.archive
+            updated_archive = dict(previous_archive)
+            updated_archive.pop(uid, None)
+            self.archive = updated_archive
 
-            # Remove only per-profile TXT exports; leave full-history exports untouched.
+            if not self.save_archive():
+                self.archive = previous_archive
+                raise RuntimeError("Could not save archive after profile deletion")
+
+            # Remove only this user's own TXT exports after the archive write succeeded.
             prefix = "ProfileInspector_" + uid + "_"
+            removed_files = 0
             if os.path.isdir(self.export_dir):
                 for filename in os.listdir(self.export_dir):
                     if filename.startswith(prefix) and filename.lower().endswith(".txt"):
@@ -1633,23 +1705,39 @@ class ProfileInspectorPlugin(BasePlugin):
                         if os.path.isfile(path):
                             try:
                                 os.remove(path)
+                                removed_files += 1
                             except Exception:
                                 self.logger.exception("Could not remove profile export: %s", filename)
 
-            if not self.save_archive():
-                raise RuntimeError("Could not save archive after profile deletion")
-            self._show_message(
-                "Данные профиля удалены",
-                "Данные пользователя «" + title + "» (ID: " + uid + ") удалены. Остальные профили сохранены.",
-                context,
+            # Close the custom profile-details dialog if deletion was initiated there.
+            active_dialog = getattr(self, "_active_profile_dialog", None)
+            active_uid = safe_text(getattr(self, "_active_profile_dialog_uid", ""))
+            if active_dialog is not None and active_uid == uid:
+                try:
+                    active_dialog.dismiss()
+                except Exception:
+                    self.logger.exception("Could not close deleted profile details page")
+                self._active_profile_dialog = None
+                self._active_profile_dialog_uid = None
+
+            self.logger.info(
+                "Deleted profile data: user_id=%s, removed_txt_exports=%s, remaining_profiles=%s",
+                uid, removed_files, len(self.archive),
             )
-        except Exception:
+            self._show_delete_result(
+                "Данные профиля «" + title + "» удалены",
+                True,
+                context or self._activity_for_delete(),
+            )
+            return True
+        except Exception as exc:
             self.logger.exception("Could not delete profile data for %s", uid)
-            self._show_message(
-                "Ошибка удаления",
-                "Не удалось полностью удалить данные этого профиля. Подробности записаны в журнал плагина.",
-                context,
+            self._show_delete_result(
+                "Не удалось удалить профиль: " + safe_text(exc),
+                False,
+                context or self._activity_for_delete(),
             )
+            return False
 
     def clear_all_data(self, dialog=None):
         try:
@@ -1803,7 +1891,7 @@ class ProfileInspectorPlugin(BasePlugin):
                 subtext="Удалить только историю и индивидуальные экспорты этого пользователя.",
                 icon="msg_delete",
                 red=True,
-                on_click=lambda view, selected_uid=uid: self.confirm_delete_profile_data(selected_uid, view),
+                on_click=self._make_delete_profile_click(uid),
             ),
         ])
         return items
